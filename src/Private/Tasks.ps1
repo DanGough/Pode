@@ -49,25 +49,33 @@ function Start-PodeTaskHousekeeper {
                     # get the task
                     $task = $PodeContext.Tasks.Items[$process.Task]
 
-                    # if completed, and no completed time set, then set one and continue
-                    if ($process.Runspace.Handler.IsCompleted -and ($null -eq $process.CompletedTime)) {
-                        $process.CompletedTime = $now
-                        $process.State = 'Completed'
+                    # if completed without the runner recording an outcome, record outcome via shared transition
+                    if (($null -ne $process.Runspace) -and $process.Runspace.Handler.IsCompleted -and ($process.State -iin 'Pending', 'Running')) {
+                        if ($process.StopRequested) {
+                            $stopError = [System.Management.Automation.ErrorRecord]::new([System.OperationCanceledException]::new("Task '$($process.Task)' process $($process.ID) was stopped before it finished."), 'PodeTaskStopped', 'OperationStopped', $process.ID)
+                            $null = Set-PodeTaskProcessOutcome -Process $process -State Failed -Exception $stopError -Time $now
+                        }
+                        else {
+                            $null = Set-PodeTaskProcessOutcome -Process $process -State Completed -Time $now
+                        }
                         continue
                     }
 
                     # if the process is completed, then close and remove
                     if (($process.State -ieq 'Completed') -and ($process.CompletedTime.AddMinutes($task.Retention.Completed) -lt $now)) {
-                        Close-PodeTaskInternal -Process $process
+                        $null = Close-PodeTaskInternal -Process $process
                         continue
                     }
 
-                    # has the process failed?
+                    # has the process failed? (includes timeouts, which carry a TimeoutException)
                     if ($process.State -ieq 'Failed') {
-                        # if we have hit the max retries, then close and remove
+                        # release the pipeline while retaining the process for review (non-blocking)
+                        $released = Close-PodeTaskInternal -Process $process -Keep -PassThru
+
+                        # if we have hit the max retries, then close and remove once the pipeline has ended
                         if ($process.Retry.Count -ge $task.Retry.Max) {
-                            if ($process.CompletedTime.AddMinutes($task.Retention.Failed) -lt $now) {
-                                Close-PodeTaskInternal -Process $process
+                            if ($released -and ($process.CompletedTime.AddMinutes($task.Retention.Failed) -lt $now)) {
+                                $null = Close-PodeTaskInternal -Process $process
                             }
 
                             continue
@@ -84,13 +92,20 @@ function Start-PodeTaskHousekeeper {
                         }
 
                         # restart the process
-                        Restart-PodeTaskInternal -ProcessId $process.ID
+                        $null = Restart-PodeTaskInternal -ProcessId $process.ID
                         continue
                     }
 
-                    # if the process is running, and the expire time has passed, then close and remove
-                    if ($process.ExpireTime -lt $now) {
-                        Close-PodeTaskInternal -Process $process
+                    # if the process is pending/running and the expire time has passed, record it as Failed with a TimeoutException
+                    if (($process.State -iin 'Pending', 'Running') -and ($null -ne $process.ExpireTime) -and ($process.ExpireTime -lt $now)) {
+                        $message = "Task '$($process.Task)' process $($process.ID) timed out after $($process.Timeout.Value) seconds (from $($process.Timeout.From))."
+                        $timeoutError = [System.Management.Automation.ErrorRecord]::new([System.TimeoutException]::new($message), 'PodeTaskTimedOut', 'OperationTimeout', $process.ID)
+
+                        if (Set-PodeTaskProcessOutcome -Process $process -State Failed -Exception $timeoutError -Time $now) {
+                            $null = Close-PodeTaskInternal -Process $process -Keep -PassThru
+                            $timeoutError | Write-PodeErrorLog
+                        }
+
                         continue
                     }
                 }
@@ -129,6 +144,52 @@ function Test-PodePipelineEnded {
     }
     catch [System.ObjectDisposedException] {
         return $true
+    }
+}
+
+function Set-PodeTaskProcessOutcome {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [hashtable]
+        $Process,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('Completed', 'Failed')]
+        [string]
+        $State,
+
+        [Parameter()]
+        [System.Management.Automation.ErrorRecord]
+        $Exception,
+
+        [Parameter()]
+        [datetime]
+        $Time = [datetime]::UtcNow
+    )
+
+    [System.Threading.Monitor]::Enter($Process)
+    try {
+        if ($Process.State -iin 'Completed', 'Failed') {
+            return $false
+        }
+
+        $Process.State = $State
+        $Process.CompletedTime = $Time
+        $Process.ExpireTime = $null
+
+        if ($State -ieq 'Failed') {
+            $Process.Exception = $Exception
+            $task = $PodeContext.Tasks.Items[$Process.Task]
+            $delay = if ($null -ne $task) { [int]$task.Retry.Delay } else { 0 }
+            $Process.Retry.From = $Time.AddMinutes($delay)
+        }
+
+        return $true
+    }
+    finally {
+        [System.Threading.Monitor]::Exit($Process)
     }
 }
 
@@ -223,7 +284,7 @@ function Close-PodeTaskInternal {
         }
     }
 
-    # remove the process and dispose its result collection
+    # only dispose Result when removing the process, so Wait-PodeTask callers can still read it
     if (!$Keep) {
         Close-PodeDisposable -Disposable $Process.Result
         $null = $PodeContext.Tasks.Processes.Remove($Process.ID)
@@ -292,6 +353,7 @@ function Invoke-PodeTaskInternal {
             CreateTime       = $createTime
             StartTime        = $null
             CompletedTime    = $null
+            EndedTime        = $null
             ExpireTime       = $expireTime
             Exception        = $null
             Timeout          = @{
@@ -393,6 +455,7 @@ function Restart-PodeTaskInternal {
             $process.ExpireTime = $expireTime
             $process.StartTime = $null
             $process.CompletedTime = $null
+            $process.EndedTime = $null
             $process.Runspace = $null
             $process.Result = $result
             $process.State = 'Pending'
@@ -458,13 +521,23 @@ function Get-PodeTaskScriptBlock {
                 throw ($PodeLocale.taskProcessDoesNotExistExceptionMessage -f $ProcessId)
             }
 
-            # set the start time and state
-            $process.StartTime = [datetime]::UtcNow
-            $process.State = 'Running'
+            # set the start time and state only if still Pending (a create-time timeout may already have failed it)
+            [System.Threading.Monitor]::Enter($process)
+            try {
+                if ($process.State -ine 'Pending') {
+                    return
+                }
 
-            # set the expire time of timeout based on "start" time
-            if (($process.Timeout.From -ieq 'Start') -and ($process.Timeout.Value -ge 0)) {
-                $process.ExpireTime = $process.StartTime.AddSeconds($process.Timeout.Value)
+                $process.StartTime = [datetime]::UtcNow
+                $process.State = 'Running'
+
+                # set the expire time of timeout based on "start" time
+                if (($process.Timeout.From -ieq 'Start') -and ($process.Timeout.Value -ge 0)) {
+                    $process.ExpireTime = $process.StartTime.AddSeconds($process.Timeout.Value)
+                }
+            }
+            finally {
+                [System.Threading.Monitor]::Exit($process)
             }
 
             # get the task, error if not found
@@ -507,38 +580,36 @@ function Get-PodeTaskScriptBlock {
             # invoke the script from the task
             Invoke-PodeScriptBlock -ScriptBlock $task.Script -Arguments $_args -Scoped -Splat -Return
 
-            # set the state to completed
-            $process.State = 'Completed'
+            # set the state to completed (first terminal state wins)
+            $null = Set-PodeTaskProcessOutcome -Process $process -State Completed
         }
         catch {
-            # update the state
+            # update the state (first terminal state wins; only log if we won the outcome or had no process)
+            $recorded = $true
             if ($null -ne $process) {
-                $process.State = 'Failed'
-                $process.ExpireTime = $null
-                $process.Retry.From = [datetime]::UtcNow.AddMinutes($task.Retry.Delay)
-                $process.Exception = $_
+                $recorded = Set-PodeTaskProcessOutcome -Process $process -State Failed -Exception $_
             }
 
-            # log the error
-            $_ | Write-PodeErrorLog
+            if ($recorded) {
+                $_ | Write-PodeErrorLog
+            }
         }
         finally {
             if ($null -ne $process) {
+                # EndedTime tracks when the pipeline actually ended; CompletedTime stays the logical outcome
                 try {
                     [System.Threading.Monitor]::Enter($process)
                     try {
-                        $process.CompletedTime = [datetime]::UtcNow
-
-                        # a stopped pipeline skips the catch above, so record it as Failed unless already terminal
-                        if ($process.StopRequested -and ($process.State -iin 'Pending', 'Running')) {
-                            $stopError = [System.Management.Automation.ErrorRecord]::new([System.OperationCanceledException]::new("Task '$($process.Task)' process $($process.ID) was stopped before it finished."), 'PodeTaskStopped', 'OperationStopped', $process.ID)
-                            $process.State = 'Failed'
-                            $process.ExpireTime = $null
-                            $process.Exception = $stopError
-                        }
+                        $process.EndedTime = [datetime]::UtcNow
                     }
                     finally {
                         [System.Threading.Monitor]::Exit($process)
+                    }
+
+                    # a stopped pipeline skips the catch above, so record it as Failed unless already terminal
+                    if ($process.StopRequested -and ($process.State -iin 'Pending', 'Running')) {
+                        $stopError = [System.Management.Automation.ErrorRecord]::new([System.OperationCanceledException]::new("Task '$($process.Task)' process $($process.ID) was stopped before it finished."), 'PodeTaskStopped', 'OperationStopped', $process.ID)
+                        $null = Set-PodeTaskProcessOutcome -Process $process -State Failed -Exception $stopError
                     }
                 }
                 catch {
